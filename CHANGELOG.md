@@ -1,5 +1,46 @@
 # Changelog
 
+## 5.0.0 (unreleased)
+
+### Breaking behavior and migration
+
+- Numeric outcomes default to a prespecified mean comparison: Welch/Games-Howell
+  for independent groups and paired t/RM ANOVA for paired groups. Explicit `rank`,
+  independent `anova`, paired `sign`, and warning-bearing legacy `auto` modes are
+  available. The old claim that all nonnormal data must use ranks was too broad:
+  the correct choice depends on the intended estimand and sampling assumptions.
+- Binary inference recognizes only conventional encodings. Custom encodings require
+  `positive_value`; binary rates consistently use 0–1 units in structured results.
+- Pairwise p-values are consistently adjusted; all comparisons are retained and
+  tables show them by default. Descriptive medians no longer imply a tested ordering.
+- Duplicate pivot keys require explicit aggregation. Invalid arguments raise ValueError.
+- Python 3.11+ and Pydantic 2 are required. Package version is prepared but not published.
+
+### Correctness and reliability
+
+- Declare Pydantic/NumPy dependencies; use public statsmodels multiplicity imports;
+  support old and new Pingouin p-value columns; exclude tests from installed wheels.
+- Fix named/duplicate indexes, column-name collisions and integer group labels.
+- Validate finite inputs, alpha, sample policy, conditions and binary mappings;
+  count missing-row exclusions and distinguish insufficient/degenerate analyses.
+- Apply Fisher fallback to sparse pairs as well as omnibus tables; use conditional
+  Monte Carlo for larger sparse tables and within-subject permutations for small
+  Cochran/Friedman designs. Handle constant binary outcomes and identical pairs.
+- Separate omnibus-only significance from nonsignificance; return raw/adjusted
+  p-values, family metadata, effects, confidence intervals for mean/proportion/sign
+  methods, and explicit limitations for rank-effect intervals.
+- Preserve caller identifiers; reject ambiguous reshape results; format tiny p-values
+  without displaying zero; provide deterministic examples and migration guidance.
+- Restore automated tests to Git visibility, isolate discovery from local scripts,
+  and gate publishing on minimum/current dependency tests and clean-wheel smoke checks.
+- Default development and release builds to Python 3.15, test Python 3.11–3.15,
+  and explicitly refresh current dependencies while retaining minimum-version tests.
+- Raise setuptools and pytest minimums to exclude known vulnerable releases, and
+  update checkout/setup-python GitHub Actions to v7.
+
+The historical 4.0.1 notes below describe the previous implementation; its unconditional
+nonnormal-to-rank and median-ordering claims are superseded by the policies above.
+
 ## 4.0.1
 
 ### Breaking Changes

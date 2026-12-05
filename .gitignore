@@ -1,5 +1,7 @@
-# Test files
-test*
+# Local experiment scripts/data (keep automated tests and workflows)
+/test*
+!/tests/
+!/tests/**
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

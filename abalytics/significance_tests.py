@@ -1,734 +1,735 @@
+"""Statistical primitives and structured, multiplicity-aware pairwise results.
+
+Every public posthoc helper retains all comparisons. ``significant_results`` is
+only a convenience view. Numeric effects use the order of ``groups`` (first minus
+second); descriptive medians never determine the direction of a rank test.
+"""
+
 from itertools import combinations
+from typing import List, Optional, Tuple
 
-# Define classes to structure the results of posthoc tests
-from typing import List, Optional
-from typing import Tuple
-
+import numpy as np
 import pandas as pd
 from pingouin import pairwise_gameshowell, rm_anova, welch_anova
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from scikit_posthocs import posthoc_dunn, posthoc_nemenyi_friedman
 from scipy import stats
-from scipy.stats import (
-    normaltest,
-    chi2_contingency,
-    fisher_exact,
-    wilcoxon,
-    friedmanchisquare,
-)
-from statsmodels.sandbox.stats.multicomp import multipletests
 from statsmodels.stats.contingency_tables import cochrans_q, mcnemar
 from statsmodels.stats.multicomp import pairwise_tukeyhsd
-from statsmodels.stats.proportion import proportions_ztest
+from statsmodels.stats.multitest import multipletests
+from statsmodels.stats.proportion import proportion_confint
+
+from .validation import (
+    binary_mapping,
+    normalize_binary,
+    numeric_frame,
+    validate_alpha,
+    validate_columns,
+    validate_options,
+)
 
 
 class GroupResult(BaseModel):
-    """Represents the result for a single group within a posthoc test."""
-
     name: str
     sample_size: int
     mean: float
     median: Optional[float] = None
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def display_name(cls, value):
+        return str(value)
+
 
 class PosthocResult(BaseModel):
-    """Represents a single posthoc test result."""
-
     analysis_method: str
     result_pretty_text: str
-    p_value: float
+    p_value: float  # Backwards-compatible name: always the adjusted p-value.
     groups: List[GroupResult]
+    raw_p_value: Optional[float] = None
+    adjusted_p_value: Optional[float] = None
+    correction_method: str = "none"
+    family_size: int = 1
+    significant: bool = False
+    effect_name: Optional[str] = None
+    effect_size: Optional[float] = None
+    confidence_interval: Optional[Tuple[float, float]] = None
+    confidence_level: Optional[float] = None
+    ci_method: Optional[str] = None
+    ci_scope: Optional[str] = None
 
 
 class PosthocResults(BaseModel):
-    """Container for multiple posthoc test results."""
-
-    significant_results: List[PosthocResult] = []
+    significant_results: List[PosthocResult] = Field(default_factory=list)
+    comparisons: List[PosthocResult] = Field(default_factory=list)
 
     def add_result(
         self,
-        analysis_method: str,
-        result_pretty_text: str,
-        p_value: float,
-        groups_info: List[dict],
+        analysis_method,
+        result_pretty_text,
+        p_value,
+        groups_info,
+        *,
+        alpha=0.05,
+        raw_p_value=None,
+        correction_method="none",
+        family_size=1,
+        **effect,
     ):
-        groups = [GroupResult(**group) for group in groups_info]
+        validate_alpha(alpha)
+        p_value = finite_pvalue(p_value)
         result = PosthocResult(
             analysis_method=analysis_method,
             result_pretty_text=result_pretty_text,
             p_value=p_value,
-            groups=groups,
+            adjusted_p_value=p_value,
+            raw_p_value=None if raw_p_value is None else finite_pvalue(raw_p_value),
+            correction_method=correction_method,
+            family_size=family_size,
+            significant=p_value < alpha,
+            groups=[GroupResult(**g) for g in groups_info],
+            **effect,
         )
-        self.significant_results.append(result)
+        self.comparisons.append(result)
+        if result.significant:
+            self.significant_results.append(result)
 
 
-# Define functions to perform various statistical tests and analyses
-def is_dichotomous(df: pd.DataFrame, variable: str) -> bool:
-    """Check if a variable in a DataFrame is dichotomous."""
-    return df[variable].nunique() == 2
+class DegenerateDataError(ValueError):
+    """A test cannot estimate its sampling variability from these observations."""
 
 
-def is_numeric(df: pd.DataFrame, variable: str) -> bool:
-    """Check if a variable in a DataFrame is numeric."""
-    return pd.api.types.is_numeric_dtype(df[variable])
+def finite_pvalue(value):
+    value = float(value)
+    if not np.isfinite(value) or not 0 <= value <= 1:
+        raise DegenerateDataError(
+            "Statistical test returned an undefined p-value; check variation and sample sizes."
+        )
+    return value
 
 
-def is_gaussian(
-    df: pd.DataFrame,
-    variable: str,
-    p_value_threshold: float,
-    group_column: str = None,
-) -> bool:
-    """Check if a variable or grouped variables in a DataFrame follow a Gaussian distribution.
-    Returns False for samples with n < 20 as a conservative policy choice:
-    normality tests are unreliable with small samples, so we default to non-parametric."""
-    MIN_NORMALTEST_N = 20
+def format_pvalue(value):
+    return "<0.001" if value < 0.001 else f"{value:.3f}"
 
-    if group_column:
-        for group in df[group_column].unique():
-            group_data = df[df[group_column] == group][variable].dropna()
-            if len(group_data) < MIN_NORMALTEST_N:
-                return False
-            if normaltest(group_data)[1] < p_value_threshold:
-                return False
-        return True
 
-    data = df[variable].dropna()
-    if len(data) < MIN_NORMALTEST_N:
+def is_dichotomous(df, variable):
+    """Recognize boolean/0-1 and conventional string binary encodings, including constants."""
+    return binary_mapping(df[variable]) is not None
+
+
+def is_numeric(df, variable):
+    return pd.api.types.is_numeric_dtype(df[variable]) and not pd.api.types.is_complex_dtype(
+        df[variable]
+    )
+
+
+def _normal(values, alpha):
+    values = np.asarray(values, dtype=float)
+    if len(values) < 20 or not np.isfinite(values).all() or np.ptp(values) == 0:
         return False
-    return normaltest(data)[1] >= p_value_threshold
+    p = stats.normaltest(values).pvalue
+    return bool(np.isfinite(p) and p >= alpha)
 
 
-def get_chi_square_significance(
-    df: pd.DataFrame, group_column: str, variable: str
-) -> float:
-    """Calculate the chi-square test significance for a given variable and group.
-    Falls back to Fisher's exact test for 2x2 tables with expected frequencies < 5."""
-    contingency_table = pd.crosstab(df[group_column], df[variable])
-    chi2, p_value, dof, expected_freq = chi2_contingency(contingency_table)
+def is_gaussian(df, variable, p_value_threshold, group_column=None):
+    """A non-rejection diagnostic, not proof of normality. n<20 returns False."""
+    validate_alpha(p_value_threshold)
+    if group_column is not None:
+        return all(
+            _normal(x, p_value_threshold) for _, x in _independent(df, group_column, variable)
+        )
+    return _normal(df[variable].dropna(), p_value_threshold)
 
-    if not (expected_freq >= 5).all():
-        if contingency_table.shape == (2, 2):
-            _, p_value = fisher_exact(contingency_table)
-        else:
-            import logging
 
-            logging.warning(
-                "Chi-square expected frequencies < 5 in some cells. "
-                "Results may be unreliable. Consider collecting more data."
-            )
+def are_differences_gaussian(df, variables, p_value_threshold):
+    validate_alpha(p_value_threshold)
+    data = _paired(df, variables)
+    return all(_normal(data[a] - data[b], p_value_threshold) for a, b in combinations(data, 2))
 
-    return p_value
+
+def _independent(df, group_column, variable):
+    validate_columns(df, [group_column, variable])
+    if df[[group_column, variable]].isna().any().any():
+        raise ValueError("Remove missing group labels and outcomes before testing.")
+    values = numeric_frame(df[[variable]])[variable].to_numpy()
+    codes, labels = pd.factorize(df[group_column], sort=False)
+    if len(labels) < 2:
+        raise ValueError("At least two observed groups are required.")
+    names = [str(x) for x in labels]
+    if len(set(names)) != len(names):
+        names = [repr(x) for x in labels]
+    return [(name, values[codes == i]) for i, name in enumerate(names)]
+
+
+def _paired(df, variables):
+    validate_columns(df, variables)
+    if len(variables) < 2:
+        raise ValueError("At least two distinct conditions are required.")
+    data = numeric_frame(df[variables]).reset_index(drop=True)
+    if len(data) < 2:
+        raise ValueError("At least two complete paired observations are required.")
+    return data
+
+
+def _long(samples):
+    # Internal names/codes avoid collisions with user labels and column names.
+    return pd.DataFrame(
+        {
+            "value": np.concatenate([x for _, x in samples]),
+            "group": np.repeat(np.arange(len(samples)), [len(x) for _, x in samples]),
+        }
+    )
+
+
+def _info(name, x):
+    return {
+        "name": str(name),
+        "sample_size": len(x),
+        "mean": float(np.mean(x)),
+        "median": float(np.median(x)),
+    }
+
+
+def _summary(groups, rank=False, binary=False):
+    a, b = groups
+    if rank:
+        return (
+            f"{a['name']} vs {b['name']}: rank comparison "
+            f"(descriptive medians {a['median']:.3f}, {b['median']:.3f})"
+        )
+    if binary:
+        return (
+            f"{a['name']} ({a['mean']:.1%}) vs {b['name']} ({b['mean']:.1%}): positive-event rates"
+        )
+    return f"{a['name']} ({a['mean']:.3f}) vs {b['name']} ({b['mean']:.3f}): means"
+
+
+def _mean_interval(a, b, alpha, family, paired=False):
+    if paired:
+        d = a - b
+        se, dof = stats.sem(d), len(d) - 1
+    else:
+        va, vb = np.var(a, ddof=1) / len(a), np.var(b, ddof=1) / len(b)
+        se = np.sqrt(va + vb)
+        dof = (va + vb) ** 2 / (va**2 / (len(a) - 1) + vb**2 / (len(b) - 1)) if se else np.inf
+    effect = float(np.mean(a) - np.mean(b))
+    margin = float(stats.t.ppf(1 - alpha / (2 * family), dof) * se)
+    return dict(
+        effect_name="mean difference",
+        effect_size=effect,
+        confidence_interval=(effect - margin, effect + margin),
+        confidence_level=1 - alpha,
+        ci_method="Bonferroni paired t" if paired else "Bonferroni Welch t",
+        ci_scope="familywise",
+    )
+
+
+def _proportion_interval(a, b, alpha, family):
+    # Exact marginal binomial intervals + union bound; valid for paired or independent samples.
+    la, ua = proportion_confint(int(np.sum(a)), len(a), alpha=alpha / (2 * family), method="beta")
+    lb, ub = proportion_confint(int(np.sum(b)), len(b), alpha=alpha / (2 * family), method="beta")
+    return dict(
+        effect_name="positive-event probability difference",
+        effect_size=float(np.mean(a) - np.mean(b)),
+        confidence_interval=(float(la - ub), float(ua - lb)),
+        confidence_level=1 - alpha,
+        ci_method="Clopper-Pearson marginal bounds with Bonferroni union bound",
+        ci_scope="familywise",
+    )
+
+
+def _column(table, old, new):
+    key = new if new in table else old
+    if key not in table or len(table) == 0:
+        raise DegenerateDataError("ANOVA could not estimate a finite p-value.")
+    return finite_pvalue(table[key].iloc[0])
+
+
+def is_levene_significant(df, group_column, variable, p_value_threshold):
+    validate_alpha(p_value_threshold)
+    samples = [x for _, x in _independent(df, group_column, variable)]
+    if all(np.ptp(x) == 0 for x in samples):
+        return False
+    with np.errstate(divide="ignore", invalid="ignore"):
+        p = stats.levene(*samples).pvalue
+    return bool(np.isfinite(p) and p < p_value_threshold)
+
+
+def _check_variances(samples):
+    if any(len(x) < 2 or np.var(x, ddof=1) == 0 for _, x in samples):
+        raise DegenerateDataError(
+            "Mean tests require at least two observations and positive variance in every group."
+        )
+
+
+def get_welch_anova_significance(df, group_column, variable):
+    samples = _independent(df, group_column, variable)
+    _check_variances(samples)
+    return _column(welch_anova(data=_long(samples), dv="value", between="group"), "p-unc", "p_unc")
+
+
+def get_oneway_anova_significance(df, group_column, variable):
+    samples = _independent(df, group_column, variable)
+    if all(np.ptp(x) == 0 for _, x in samples):
+        raise DegenerateDataError(
+            "ANOVA cannot estimate within-group variance from constant groups."
+        )
+    return finite_pvalue(stats.f_oneway(*[x for _, x in samples]).pvalue)
+
+
+def get_kruskal_wallis_significance(df, group_column, variable):
+    samples = _independent(df, group_column, variable)
+    if np.ptp(np.concatenate([x for _, x in samples])) == 0:
+        return 1.0
+    return finite_pvalue(stats.kruskal(*[x for _, x in samples]).pvalue)
+
+
+def get_games_howell_posthoc_results(df, group_column, variable, p_value_threshold):
+    validate_alpha(p_value_threshold)
+    samples = _independent(df, group_column, variable)
+    _check_variances(samples)
+    table = pairwise_gameshowell(data=_long(samples), dv="value", between="group")
+    result, family = PosthocResults(), len(table)
+    for _, row in table.iterrows():
+        na, a = samples[int(row["A"])]
+        nb, b = samples[int(row["B"])]
+        groups = [_info(na, a), _info(nb, b)]
+        p = row["pval"]
+        raw = stats.ttest_ind(a, b, equal_var=False).pvalue
+        effect = _mean_interval(a, b, p_value_threshold, family)
+        # Games-Howell simultaneous interval uses the same studentized range as its p-value.
+        margin = (
+            stats.studentized_range.ppf(1 - p_value_threshold, len(samples), row["df"])
+            * row["se"]
+            / np.sqrt(2)
+        )
+        delta = effect["effect_size"]
+        effect.update(
+            confidence_interval=(delta - margin, delta + margin),
+            ci_method="Games-Howell studentized range",
+        )
+        result.add_result(
+            "Games-Howell",
+            _summary(groups),
+            p,
+            groups,
+            alpha=p_value_threshold,
+            raw_p_value=raw,
+            correction_method="Games-Howell",
+            family_size=family,
+            **effect,
+        )
+    return result
+
+
+def get_tukeyhsd_posthoc_results(df, group_column, variable, p_value_threshold):
+    validate_alpha(p_value_threshold)
+    samples = _independent(df, group_column, variable)
+    data = _long(samples)
+    tukey = pairwise_tukeyhsd(data.value, data.group, alpha=p_value_threshold)
+    result = PosthocResults()
+    pairs = list(combinations(range(len(samples)), 2))
+    for i, (ia, ib) in enumerate(pairs):
+        na, a = samples[ia]
+        nb, b = samples[ib]
+        groups = [_info(na, a), _info(nb, b)]
+        lo, hi = tukey.confint[i]  # statsmodels reports second minus first.
+        result.add_result(
+            "Tukey HSD",
+            _summary(groups),
+            tukey.pvalues[i],
+            groups,
+            alpha=p_value_threshold,
+            correction_method="Tukey HSD",
+            family_size=len(pairs),
+            effect_name="mean difference",
+            effect_size=float(a.mean() - b.mean()),
+            confidence_interval=(-float(hi), -float(lo)),
+            confidence_level=1 - p_value_threshold,
+            ci_method="Tukey HSD studentized range",
+            ci_scope="familywise",
+        )
+    return result
+
+
+def get_dunn_posthoc_results(df, group_column, variable, p_value_threshold):
+    validate_alpha(p_value_threshold)
+    samples = _independent(df, group_column, variable)
+    data = _long(samples)
+    pairs = list(combinations(range(len(samples)), 2))
+    raw = (
+        np.ones((len(samples), len(samples)))
+        if np.ptp(data.value) == 0
+        else posthoc_dunn(data, val_col="value", group_col="group", p_adjust=None).to_numpy()
+    )
+    adjusted = multipletests([raw[i, j] for i, j in pairs], method="holm")[1]
+    result = PosthocResults()
+    for (i, j), p in zip(pairs, adjusted):
+        na, a = samples[i]
+        nb, b = samples[j]
+        groups = [_info(na, a), _info(nb, b)]
+        superiority = stats.mannwhitneyu(a, b).statistic / (len(a) * len(b))
+        result.add_result(
+            "Dunn",
+            _summary(groups, rank=True),
+            p,
+            groups,
+            alpha=p_value_threshold,
+            raw_p_value=raw[i, j],
+            correction_method="holm",
+            family_size=len(pairs),
+            effect_name="probability first exceeds second (ties count half)",
+            effect_size=float(superiority),
+            ci_method="Not estimated for this descriptive rank effect",
+        )
+    return result
+
+
+def _binary_table_p(table, n_resamples=9999, random_state=0):
+    table = np.asarray(table, dtype=int)
+    if np.any(table.sum(axis=0) == 0):
+        return 1.0, "Constant binary outcome"
+    chi, p, _, expected = stats.chi2_contingency(table)
+    if (expected >= 5).all():
+        return finite_pvalue(p), "Chi-square (Yates correction)" if table.shape == (
+            2,
+            2,
+        ) else "Chi-square"
+    if table.shape == (2, 2):
+        return finite_pvalue(stats.fisher_exact(table).pvalue), "Fisher exact"
+    # Conditional Monte Carlo with fixed row and column totals, available in SciPy >=1.12.
+    observed = np.sum((table - expected) ** 2 / expected)
+    rng, exceed = np.random.default_rng(random_state), 0
+    for start in range(0, n_resamples, 256):
+        count = min(256, n_resamples - start)
+        draws = stats.random_table.rvs(
+            table.sum(axis=1), table.sum(axis=0), size=count, random_state=rng
+        )
+        simulated = np.sum((draws - expected) ** 2 / expected, axis=(1, 2))
+        exceed += np.count_nonzero(simulated >= observed - 1e-12)
+    return (exceed + 1) / (n_resamples + 1), "Chi-square (conditional Monte Carlo)"
+
+
+def get_chi_square_test(
+    df, group_column, variable, *, positive_value=None, n_resamples=9999, random_state=0
+):
+    validate_options(0.05, n_resamples=n_resamples, random_state=random_state)
+    data, _ = normalize_binary(df, [variable], positive_value)
+    samples = _independent(data, group_column, variable)
+    table = [[len(x) - int(x.sum()), int(x.sum())] for _, x in samples]
+    return _binary_table_p(table, n_resamples, random_state)
+
+
+def get_chi_square_significance(df, group_column, variable, **kwargs):
+    return get_chi_square_test(df, group_column, variable, **kwargs)[0]
 
 
 def get_chi_square_posthoc_results(
-    df: pd.DataFrame, group_column: str, variable: str, p_value_threshold: float
-) -> PosthocResults:
-    """Perform posthoc analysis for chi-square test results."""
-    posthoc_results = PosthocResults()
-    contingency_table = pd.crosstab(df[group_column], df[variable])
-    group_combinations = list(combinations(contingency_table.index, 2))
-    p_values = []
-
-    # Determine the "positive" column dynamically
-    truthy_values = [True, 1, 1.0, "true", "True", "yes", "Yes", "Y", "y"]
-    positive_col = None
-    for col in contingency_table.columns:
-        if col in truthy_values:
-            positive_col = col
-            break
-    if positive_col is None:
-        # Fallback: use the column with the higher overall count
-        positive_col = contingency_table.sum().idxmax()
-
-    for group_a, group_b in group_combinations:
-        count = [
-            contingency_table.loc[group_a, positive_col],
-            contingency_table.loc[group_b, positive_col],
-        ]
-        nobs = [
-            contingency_table.loc[group_a].sum(),
-            contingency_table.loc[group_b].sum(),
-        ]
-        rate_a, rate_b = (count[0] / nobs[0]) * 100, (count[1] / nobs[1]) * 100
-        _, p_value = proportions_ztest(count, nobs)
-        p_values.append(p_value)
-
-        if p_value < p_value_threshold:
-            groups_info = sorted(
-                [
-                    {"name": group_a, "sample_size": nobs[0], "mean": rate_a},
-                    {"name": group_b, "sample_size": nobs[1], "mean": rate_b},
-                ],
-                key=lambda x: x["mean"],
-                reverse=True,
-            )
-            result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['mean']:.1f}%) > {groups_info[1]['name']} ({groups_info[1]['mean']:.1f}%)"
-            posthoc_results.add_result(
-                "Chi-square", result_pretty_text, p_value, groups_info
-            )
-
-    # Apply Bonferroni correction if there are any p-values to correct
-    if p_values:
-        corrected_alpha = p_value_threshold / len(p_values)
-        posthoc_results.significant_results = [
-            result
-            for result in posthoc_results.significant_results
-            if result.p_value < corrected_alpha
-        ]
-
-    return posthoc_results
-
-
-def are_differences_gaussian(
-    df: pd.DataFrame, variables: List[str], p_value_threshold: float
-) -> bool:
-    """Check if the pairwise differences between variables follow a Gaussian distribution.
-    This is the correct assumption to test for repeated measures ANOVA."""
-    MIN_NORMALTEST_N = 20
-    for v1, v2 in combinations(variables, 2):
-        diff = df[v1] - df[v2]
-        diff = diff.dropna()
-        if len(diff) < MIN_NORMALTEST_N:
-            return False
-        _, p = normaltest(diff)
-        if p < p_value_threshold:
-            return False
-    return True
-
-
-def is_levene_significant(
-    df: pd.DataFrame, group_column: str, variable: str, p_value_threshold: float
-) -> bool:
-    """
-    Determines if the variances across groups are significantly different using Levene's test.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - group_column (str): The column name representing the groups.
-    - variable (str): The column name of the variable to test for homogeneity of variances.
-    - p_value_threshold (float): The significance level.
-
-    Returns:
-    - bool: True if variances are significantly different, False otherwise.
-    """
-    # Extract data for each group
-    data_groups = [
-        df[df[group_column] == group][variable] for group in df[group_column].unique()
-    ]
-    # Perform Levene's test
-    _, p_value = stats.levene(*data_groups)
-    # Determine significance
-    return p_value < p_value_threshold
-
-
-def get_welch_anova_significance(
-    df: pd.DataFrame, group_column: str, variable: str
-) -> float:
-    """
-    Calculates the significance of differences between group means using Welch's ANOVA.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - group_column (str): The column name representing the groups.
-    - variable (str): The column name of the variable to test.
-
-    Returns:
-    - float: The p-value from Welch's ANOVA.
-    """
-    # Perform Welch's ANOVA and return the p-value
-    return welch_anova(data=df, dv=variable, between=group_column).loc[0, "p-unc"]
-
-
-def get_games_howell_posthoc_results(
-    df: pd.DataFrame, group_column: str, variable: str, p_value_threshold: float
-) -> PosthocResults:
-    """
-    Performs the Games-Howell posthoc test to identify differences between pairs of groups.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - group_column (str): The column name representing the groups.
-    - variable (str): The column name of the variable to test.
-    - p_value_threshold (float): The significance level for identifying significant differences.
-
-    Returns:
-    - PosthocResults: An object containing significant posthoc test results.
-    """
-    posthoc_results = PosthocResults()
-    # Perform Games-Howell posthoc test
-    games_howell_results = pairwise_gameshowell(
-        data=df, dv=variable, between=group_column
-    )
-    # Aggregate group statistics
-    group_stats = (
-        df.groupby(group_column)[variable].agg(["mean", "median", "size"]).reset_index()
-    )
-
-    # Filter significant results and add to posthoc results
-    significant_results = games_howell_results[
-        games_howell_results["pval"] < p_value_threshold
-    ]
-    for _, row in significant_results.iterrows():
-        group_a_stats = group_stats[group_stats[group_column] == row["A"]].iloc[0]
-        group_b_stats = group_stats[group_stats[group_column] == row["B"]].iloc[0]
-        groups_info = sorted(
-            [
-                {
-                    "name": row["A"],
-                    "sample_size": group_a_stats["size"],
-                    "mean": group_a_stats["mean"],
-                    "median": group_a_stats["median"],
-                },
-                {
-                    "name": row["B"],
-                    "sample_size": group_b_stats["size"],
-                    "mean": group_b_stats["mean"],
-                    "median": group_b_stats["median"],
-                },
-            ],
-            key=lambda x: x["mean"],
-            reverse=True,
+    df, group_column, variable, p_value_threshold, *, positive_value=None
+):
+    validate_alpha(p_value_threshold)
+    data, _ = normalize_binary(df, [variable], positive_value)
+    samples = _independent(data, group_column, variable)
+    pairs = list(combinations(samples, 2))
+    result = PosthocResults()
+    for (na, a), (nb, b) in pairs:
+        raw, method = _binary_table_p(
+            [[len(a) - int(a.sum()), int(a.sum())], [len(b) - int(b.sum()), int(b.sum())]]
         )
-        result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['mean']:.3f}) > {groups_info[1]['name']} ({groups_info[1]['mean']:.3f})"
-        posthoc_results.add_result(
-            "Games-Howell", result_pretty_text, row["pval"], groups_info
+        groups = [_info(na, a), _info(nb, b)]
+        result.add_result(
+            method,
+            _summary(groups, binary=True),
+            min(1, raw * len(pairs)),
+            groups,
+            alpha=p_value_threshold,
+            raw_p_value=raw,
+            correction_method="bonferroni",
+            family_size=len(pairs),
+            **_proportion_interval(a, b, p_value_threshold, len(pairs)),
         )
-
-    return posthoc_results
-
-
-def get_oneway_anova_significance(
-    df: pd.DataFrame, group_column: str, variable: str
-) -> float:
-    """
-    Calculates the significance of differences between group means using one-way ANOVA.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - group_column (str): The column name representing the groups.
-    - variable (str): The column name of the variable to test.
-
-    Returns:
-    - float: The p-value from the one-way ANOVA test.
-    """
-    group_data = [
-        df[df[group_column] == group][variable] for group in df[group_column].unique()
-    ]
-    _, p_value = stats.f_oneway(*group_data)
-    return p_value
+    return result
 
 
-def get_kruskal_wallis_significance(
-    df: pd.DataFrame, group_column: str, variable: str
-) -> float:
-    """
-    Calculates the significance of differences between group medians using Kruskal-Wallis H-test.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - group_column (str): The column name representing the groups.
-    - variable (str): The column name of the variable to test.
-
-    Returns:
-    - float: The p-value from the Kruskal-Wallis H-test.
-    """
-    group_data = [
-        df[df[group_column] == group][variable] for group in df[group_column].unique()
-    ]
-    _, p_value = stats.kruskal(*group_data)
-    return p_value
+def _row_permutation_p(data, statistic, n_resamples, random_state):
+    observed = statistic(data[None, :, :])[0]
+    rng, exceed = np.random.default_rng(random_state), 0
+    # Bound temporary arrays even for large experiments.
+    batch = max(1, min(128, 1_000_000 // data.size))
+    for start in range(0, n_resamples, batch):
+        count = min(batch, n_resamples - start)
+        order = rng.random((count, *data.shape)).argsort(axis=2)
+        draws = np.take_along_axis(np.broadcast_to(data, (count, *data.shape)), order, axis=2)
+        exceed += np.count_nonzero(statistic(draws) >= observed - 1e-12)
+    return float((exceed + 1) / (n_resamples + 1))
 
 
-def get_tukeyhsd_posthoc_results(
-    df: pd.DataFrame, group_column: str, variable: str, p_value_threshold: float
-) -> PosthocResults:
-    """
-    Performs Tukey's Honest Significant Difference (HSD) test to identify differences between pairs of group means.
+def get_cochrans_q_test(
+    df, variables_to_compare, *, positive_value=None, n_resamples=9999, random_state=0
+):
+    validate_options(0.05, n_resamples=n_resamples, random_state=random_state)
+    data, _ = normalize_binary(df, variables_to_compare, positive_value)
+    x = _paired(data, variables_to_compare).to_numpy()
+    informative = x[np.ptp(x, axis=1) > 0]
+    if len(informative) == 0:
+        return 1.0, "Cochran's Q (no discordance)"
+    if len(informative) < 25:
+        # Row-constant subjects add the same quantity to each column; they cancel in Q.
+        def statistic(draws):
+            totals = draws.sum(axis=1)
+            return np.sum((totals - totals.mean(axis=1, keepdims=True)) ** 2, axis=1)
 
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - group_column (str): The column name representing the groups.
-    - variable (str): The column name of the variable to test.
-    - p_value_threshold (float): The significance level for identifying significant differences.
-
-    Returns:
-    - PosthocResults: An object containing significant posthoc test results.
-    """
-    posthoc_results = PosthocResults()
-    tukey = pairwise_tukeyhsd(
-        endog=df[variable], groups=df[group_column], alpha=p_value_threshold
-    )
-    group_stats = (
-        df.groupby(group_column)[variable].agg(["mean", "median", "size"]).reset_index()
-    )
-
-    pairs = list(combinations(tukey.groupsunique, 2))
-    for i, (group_a, group_b) in enumerate(pairs):
-        if not tukey.reject[i]:
-            continue
-        group_a_stats = group_stats.loc[group_stats[group_column] == group_a].iloc[0]
-        group_b_stats = group_stats.loc[group_stats[group_column] == group_b].iloc[0]
-        groups_info = sorted(
-            [
-                {
-                    "name": group_a,
-                    "sample_size": group_a_stats["size"],
-                    "mean": group_a_stats["mean"],
-                    "median": group_a_stats["median"],
-                },
-                {
-                    "name": group_b,
-                    "sample_size": group_b_stats["size"],
-                    "mean": group_b_stats["mean"],
-                    "median": group_b_stats["median"],
-                },
-            ],
-            key=lambda x: x["mean"],
-            reverse=True,
-        )
-        result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['mean']:.3f}) > {groups_info[1]['name']} ({groups_info[1]['mean']:.3f})"
-        posthoc_results.add_result(
-            "Tukey HSD", result_pretty_text, tukey.pvalues[i], groups_info
-        )
-
-    return posthoc_results
+        return _row_permutation_p(
+            informative, statistic, n_resamples, random_state
+        ), "Cochran's Q (within-subject permutation)"
+    return finite_pvalue(cochrans_q(x).pvalue), "Cochran's Q"
 
 
-def get_dunn_posthoc_results(
-    df: pd.DataFrame, group_column: str, variable: str, p_value_threshold: float
-) -> PosthocResults:
-    """
-    Performs Dunn's posthoc test following a Kruskal-Wallis H-test to identify differences between pairs of group medians.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - group_column (str): The column name representing the groups.
-    - variable (str): The column name of the variable to test.
-    - p_value_threshold (float): The significance level for identifying significant differences.
-
-    Returns:
-    - PosthocResults: An object containing significant posthoc test results.
-    """
-    posthoc_results = PosthocResults()
-    dunn_results = posthoc_dunn(
-        df, val_col=variable, group_col=group_column, p_adjust="holm"
-    )
-    group_stats = (
-        df.groupby(group_column)[variable].agg(["mean", "median", "size"]).reset_index()
-    )
-
-    # Iterate only over the upper triangle of the matrix, excluding the diagonal
-    for i in range(dunn_results.shape[0]):
-        for j in range(i + 1, dunn_results.shape[1]):
-            p_value = dunn_results.iloc[i, j]
-            if p_value < p_value_threshold:
-                group_a_name = group_stats.iloc[i][group_column]
-                group_b_name = group_stats.iloc[j][group_column]
-                group_a_stats = group_stats.iloc[i]
-                group_b_stats = group_stats.iloc[j]
-
-                groups_info = sorted(
-                    [
-                        {
-                            "name": group_a_name,
-                            "sample_size": group_a_stats["size"],
-                            "mean": group_a_stats["mean"],
-                            "median": group_a_stats["median"],
-                        },
-                        {
-                            "name": group_b_name,
-                            "sample_size": group_b_stats["size"],
-                            "mean": group_b_stats["mean"],
-                            "median": group_b_stats["median"],
-                        },
-                    ],
-                    key=lambda x: x["median"],
-                    reverse=True,
-                )
-
-                result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['median']:.3f}) > {groups_info[1]['name']} ({groups_info[1]['median']:.3f})"
-                posthoc_results.add_result(
-                    "Dunn", result_pretty_text, p_value, groups_info
-                )
-
-    return posthoc_results
-
-
-def get_cochrans_q_significance(
-    df: pd.DataFrame, variables_to_compare: List[str]
-) -> float:
-    """Performs Cochran's Q test as an omnibus test for >2 dependent dichotomous variables.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - variables_to_compare (List[str]): The column names of dichotomous variables.
-
-    Returns:
-    - float: The p-value from Cochran's Q test.
-    """
-    data = df[variables_to_compare].values.astype(int)
-    result = cochrans_q(data)
-    return result.pvalue
+def get_cochrans_q_significance(df, variables_to_compare, **kwargs):
+    return get_cochrans_q_test(df, variables_to_compare, **kwargs)[0]
 
 
 def get_mcnemar_results(
-    df: pd.DataFrame, variables_to_compare: List[str], p_value_threshold: float
-) -> Tuple[float, PosthocResults]:
-    """
-    Performs McNemar's test or its extension for more than two groups and returns the p-value and posthoc results.
-    This function is designed to work with binary categorical data to compare the proportions of categories between two related samples.
-
-    Parameters:
-    - df (pandas.DataFrame): The dataframe containing the data to analyze.
-    - variables_to_compare (List[str]): The column names in df that are to be analyzed for statistical significance.
-    - p_value_threshold (float): The threshold for determining statistical significance.
-
-    Returns:
-    - Tuple[float, PosthocResults]: A tuple containing the p-value of the McNemar's test and the posthoc results.
-    """
-    posthoc_results = PosthocResults()
-    p_values = []
-
-    # Iterate over all pairs of variables to compare
-    for var1, var2 in combinations(variables_to_compare, 2):
-        # Create a contingency table for the pair of variables
-        contingency_table = pd.crosstab(df[var1], df[var2])
-        # Use exact test when discordant cell counts are small
-        b = contingency_table.iloc[0, 1]
-        c = contingency_table.iloc[1, 0]
-        use_exact = (b + c) < 25
-        result = mcnemar(contingency_table, exact=use_exact)
-        p_value = result.pvalue
-        p_values.append(p_value)
-
-        # If the result is significant, add it to the posthoc results
-        if p_value < p_value_threshold:
-            # Extract statistics for each variable
-            groups_info = [
-                {
-                    "name": variable,
-                    "sample_size": df[variable].size,
-                    "mean": df[variable].mean(),
-                    "median": df[variable].median(),
-                }
-                for variable in [var1, var2]
-            ]
-            # Sort groups by mean for consistent presentation
-            groups_info.sort(key=lambda x: x["mean"], reverse=True)
-            # Format the result text
-            result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['mean']:.3f}) > {groups_info[1]['name']} ({groups_info[1]['mean']:.3f})"
-            # Add the result to posthoc results
-            posthoc_results.add_result(
-                "McNemar", result_pretty_text, p_value, groups_info
-            )
-
-    # Apply Bonferroni correction for multiple pairwise comparisons
-    if len(p_values) > 1:
-        corrected_alpha = p_value_threshold / len(p_values)
-        posthoc_results.significant_results = [
-            r for r in posthoc_results.significant_results if r.p_value < corrected_alpha
-        ]
-
-    omnibus_pvalue = min(p_values) if p_values else 1.0
-    return omnibus_pvalue, posthoc_results
-
-
-def get_repeated_measures_anova_significance(
-    df: pd.DataFrame, variables_to_compare: List[str]
-) -> float:
-    """
-    Calculates the significance of differences between conditions using repeated measures ANOVA.
-    Applies Greenhouse-Geisser correction when sphericity is violated.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - variables_to_compare (List[str]): The column names representing the conditions to compare.
-
-    Returns:
-    - float: The p-value from the repeated measures ANOVA test.
-    """
-    # Convert the dataframe to long format for ANOVA
-    df_long = pd.melt(
-        df.reset_index(),
-        id_vars=["index"],
-        value_vars=variables_to_compare,
-        var_name="conditions",
-        value_name="value",
+    df,
+    variables_to_compare,
+    p_value_threshold,
+    *,
+    positive_value=None,
+    n_resamples=9999,
+    random_state=0,
+):
+    validate_alpha(p_value_threshold)
+    data, _ = normalize_binary(df, variables_to_compare, positive_value)
+    data = _paired(data, variables_to_compare)
+    pairs = list(combinations(data, 2))
+    result = PosthocResults()
+    pvalues = []
+    for va, vb in pairs:
+        a, b = data[va].to_numpy(), data[vb].to_numpy()
+        table = pd.crosstab(data[va], data[vb]).reindex(index=[0, 1], columns=[0, 1], fill_value=0)
+        discordant = int(table.iloc[0, 1] + table.iloc[1, 0])
+        exact = discordant < 25
+        raw = 1.0 if discordant == 0 else finite_pvalue(mcnemar(table, exact=exact).pvalue)
+        pvalues.append(raw)
+        groups = [_info(va, a), _info(vb, b)]
+        result.add_result(
+            "McNemar exact" if exact else "McNemar (continuity corrected)",
+            _summary(groups, binary=True),
+            min(1, raw * len(pairs)),
+            groups,
+            alpha=p_value_threshold,
+            raw_p_value=raw,
+            correction_method="bonferroni",
+            family_size=len(pairs),
+            **_proportion_interval(a, b, p_value_threshold, len(pairs)),
+        )
+    omnibus = (
+        pvalues[0]
+        if len(pairs) == 1
+        else get_cochrans_q_significance(
+            data, list(data), n_resamples=n_resamples, random_state=random_state
+        )
     )
-    df_long.rename(columns={"index": "subject_id"}, inplace=True)
-
-    # Use pingouin's rm_anova which handles sphericity testing and GG correction
-    aov = rm_anova(
-        data=df_long,
-        dv="value",
-        within="conditions",
-        subject="subject_id",
-        correction=True,
-    )
-
-    # Use GG-corrected p-value if sphericity is violated, otherwise uncorrected
-    if len(variables_to_compare) > 2 and not aov["sphericity"].iloc[0]:
-        p_value = aov["p-GG-corr"].iloc[0]
-    else:
-        p_value = aov["p-unc"].iloc[0]
-
-    return p_value
+    return float(omnibus), result
 
 
-def get_repeated_measures_anova_posthoc_results(
-    df: pd.DataFrame, variables_to_compare: List[str], p_value_threshold: float
-) -> PosthocResults:
-    """
-    Performs posthoc pairwise comparisons after repeated measures ANOVA to identify significant differences.
+def _paired_t(a, b):
+    d = a - b
+    if np.ptp(d) == 0:
+        if np.all(d == 0):
+            return 1.0
+        raise DegenerateDataError(
+            "Constant nonzero paired differences do not estimate sampling variance."
+        )
+    return finite_pvalue(stats.ttest_rel(a, b).pvalue)
 
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data.
-    - variables_to_compare (List[str]): The column names representing the conditions to compare.
-    - p_value_threshold (float): The significance level for identifying significant differences.
 
-    Returns:
-    - PosthocResults: An object containing significant posthoc test results.
-    """
-    posthoc_results = PosthocResults()
-    # Generate all pairwise comparisons
-    pairwise_comparisons = [
-        (var1, var2, *stats.ttest_rel(df[var1], df[var2]))
-        for var1, var2 in combinations(variables_to_compare, 2)
-    ]
+def get_repeated_measures_anova_significance(df, variables_to_compare):
+    data = _paired(df, variables_to_compare)
+    if len(data.columns) == 2:
+        return _paired_t(data.iloc[:, 0].to_numpy(), data.iloc[:, 1].to_numpy())
+    if np.all(np.ptp(data.to_numpy(), axis=1) == 0):
+        return 1.0
+    # Wide-form ANOVA assigns identity by row, independent of the original index/name.
+    data.columns = [f"condition_{i}" for i in range(len(data.columns))]
+    aov = rm_anova(data=data, correction=True)
+    if "sphericity" in aov and not bool(aov.sphericity.iloc[0]):
+        return _column(aov, "p-GG-corr", "p_GG_corr")
+    return _column(aov, "p-unc", "p_unc")
 
-    # Adjust p-values for multiple comparisons using Bonferroni correction
-    _, pvals_corrected, _, _ = multipletests(
-        [p_val for _, _, _, p_val in pairwise_comparisons],
+
+def get_repeated_measures_anova_posthoc_results(df, variables_to_compare, p_value_threshold):
+    validate_alpha(p_value_threshold)
+    data = _paired(df, variables_to_compare)
+    pairs = list(combinations(data, 2))
+    result = PosthocResults()
+    for va, vb in pairs:
+        a, b = data[va].to_numpy(), data[vb].to_numpy()
+        raw = _paired_t(a, b)
+        groups = [_info(va, a), _info(vb, b)]
+        result.add_result(
+            "Paired t-test",
+            _summary(groups),
+            min(1, raw * len(pairs)),
+            groups,
+            alpha=p_value_threshold,
+            raw_p_value=raw,
+            correction_method="bonferroni",
+            family_size=len(pairs),
+            **_mean_interval(a, b, p_value_threshold, len(pairs), paired=True),
+        )
+    return result
+
+
+def get_wilcoxon_results(df, variables_to_compare, p_value_threshold):
+    """Test symmetry of paired differences about zero, not equality of marginal medians."""
+    validate_alpha(p_value_threshold)
+    data = _paired(df, variables_to_compare)
+    if len(data.columns) != 2:
+        raise ValueError("Exactly two variables must be compared for Wilcoxon.")
+    a, b = data.iloc[:, 0].to_numpy(), data.iloc[:, 1].to_numpy()
+    d = a - b
+    p = 1.0 if np.all(d == 0) else finite_pvalue(stats.wilcoxon(d).pvalue)
+    ranks = stats.rankdata(np.abs(d[d != 0]))
+    signed = np.sign(d[d != 0])
+    effect = float(np.sum(ranks * signed) / np.sum(ranks)) if len(ranks) else 0.0
+    groups = [_info(data.columns[0], a), _info(data.columns[1], b)]
+    result = PosthocResults()
+    result.add_result(
+        "Wilcoxon",
+        _summary(groups, rank=True),
+        p,
+        groups,
         alpha=p_value_threshold,
-        method="bonferroni",
+        raw_p_value=p,
+        effect_name="matched-pairs rank-biserial correlation",
+        effect_size=effect,
+        ci_method="Not estimated for this descriptive rank effect",
     )
-
-    # Filter and add significant results to posthoc results
-    for (var1, var2, _, p_val), p_val_corrected in zip(
-        pairwise_comparisons, pvals_corrected
-    ):
-        if p_val_corrected < p_value_threshold:
-            groups_info = [
-                {
-                    "name": var,
-                    "sample_size": df[var].size,
-                    "mean": df[var].mean(),
-                    "median": df[var].median(),
-                }
-                for var in [var1, var2]
-            ]
-            # Sort groups by mean for consistent presentation
-            groups_info.sort(key=lambda x: x["mean"], reverse=True)
-            result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['mean']:.3f}) > {groups_info[1]['name']} ({groups_info[1]['mean']:.3f})"
-            posthoc_results.add_result(
-                "Repeated Measures ANOVA",
-                result_pretty_text,
-                p_val_corrected,
-                groups_info,
-            )
-
-    return posthoc_results
+    return p, result
 
 
-def get_wilcoxon_results(
-    df: pd.DataFrame, variables_to_compare: List[str], p_value_threshold: float
-) -> Tuple[float, PosthocResults]:
-    """
-    Performs the Wilcoxon signed-rank test for two paired samples and returns the p-value and posthoc results.
-    This function is designed for paired comparisons to test the null hypothesis that two related paired samples
-    come from the same distribution.
-
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data to analyze.
-    - variables_to_compare (List[str]): A list containing exactly two column names in df that are to be analyzed for statistical significance.
-    - p_value_threshold (float): The threshold for determining statistical significance.
-
-    Returns:
-    - Tuple[float, PosthocResults]: A tuple containing the p-value of the Wilcoxon signed-rank test and the posthoc results.
-    """
-    assert (
-        len(variables_to_compare) == 2
-    ), "Exactly two variables must be compared for the Wilcoxon test."
-
-    posthoc_results = PosthocResults()
-    var1, var2 = variables_to_compare
-    data1, data2 = df[var1], df[var2]
-
-    _, p_value = wilcoxon(data1, data2)
-
-    groups_info = [
-        {
-            "name": var,
-            "sample_size": df[var].size,
-            "mean": df[var].mean(),
-            "median": df[var].median(),
-        }
-        for var in variables_to_compare
-    ]
-    groups_info.sort(key=lambda x: x["median"], reverse=True)
-
-    if p_value < p_value_threshold:
-        result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['median']:.3f}) > {groups_info[1]['name']} ({groups_info[1]['median']:.3f})"
-        posthoc_results.add_result("Wilcoxon", result_pretty_text, p_value, groups_info)
-
-    return p_value, posthoc_results
+def get_sign_results(df, variables_to_compare, p_value_threshold):
+    """Exact paired sign test; zero differences excluded explicitly."""
+    validate_alpha(p_value_threshold)
+    data = _paired(df, variables_to_compare)
+    if len(data.columns) != 2:
+        raise ValueError("The sign test requires exactly two conditions.")
+    a, b = data.iloc[:, 0].to_numpy(), data.iloc[:, 1].to_numpy()
+    d = a - b
+    nonzero = d[d != 0]
+    test = (
+        stats.binomtest(np.count_nonzero(nonzero > 0), len(nonzero), p=0.5)
+        if len(nonzero)
+        else None
+    )
+    p = float(test.pvalue) if test else 1.0
+    interval = test.proportion_ci(confidence_level=1 - p_value_threshold) if test else None
+    groups = [_info(data.columns[0], a), _info(data.columns[1], b)]
+    result = PosthocResults()
+    result.add_result(
+        "Paired sign test",
+        _summary(groups, rank=True).replace("rank comparison", "paired sign comparison"),
+        p,
+        groups,
+        alpha=p_value_threshold,
+        raw_p_value=p,
+        effect_name="probability first exceeds second conditional on nonzero difference",
+        effect_size=float(np.mean(nonzero > 0)) if len(nonzero) else None,
+        confidence_interval=tuple(interval) if interval else None,
+        confidence_level=1 - p_value_threshold if interval else None,
+        ci_method="Clopper-Pearson",
+        ci_scope="pointwise",
+    )
+    return p, result
 
 
-def get_friedman_significance(
-    df: pd.DataFrame, variables_to_compare: List[str]
-) -> float:
-    """
-    Performs the Friedman test for repeated measures on ranks and returns the p-value.
-    This non-parametric test is used to detect differences in treatments across multiple test attempts.
+def get_friedman_test(
+    df, variables_to_compare, *, n_resamples=9999, random_state=0, permutation=None
+):
+    validate_options(0.05, n_resamples=n_resamples, random_state=random_state)
+    data = _paired(df, variables_to_compare)
+    x = data.to_numpy()
+    n, k = x.shape
+    if k < 3:
+        raise ValueError("Friedman requires at least three conditions.")
+    if np.all(np.ptp(x, axis=1) == 0):
+        return 1.0, "Friedman (no within-subject variation)"
+    if permutation is True or (permutation is None and (k <= 6 or n <= 10)):
+        ranks = stats.rankdata(x, axis=1)
 
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data to analyze.
-    - variables_to_compare (List[str]): The column names in df that are to be analyzed for statistical significance.
+        def statistic(draws):
+            return np.sum(draws.sum(axis=1) ** 2, axis=1)
 
-    Returns:
-    - float: The p-value of the Friedman test, indicating the probability of observing the given result by chance.
-    """
-    data = [df[variable].values for variable in variables_to_compare]
-    _, p_value = friedmanchisquare(*data)
-    return p_value
+        return _row_permutation_p(
+            ranks, statistic, n_resamples, random_state
+        ), "Friedman (within-subject permutation)"
+    return finite_pvalue(stats.friedmanchisquare(*[data[c] for c in data]).pvalue), "Friedman"
 
 
-def get_nemenyi_results(
-    df: pd.DataFrame, variables_to_compare: List[str], p_value_threshold: float
-) -> PosthocResults:
-    """
-    Performs the Nemenyi posthoc test suitable after the Friedman test to identify differences between pairs of group medians.
-    This test is used when the Friedman test has indicated significant differences, to find out which groups differ.
+def get_friedman_significance(df, variables_to_compare, **kwargs):
+    return get_friedman_test(df, variables_to_compare, **kwargs)[0]
 
-    Parameters:
-    - df (pd.DataFrame): The dataframe containing the data to analyze.
-    - variables_to_compare (List[str]): The column names in df that are to be analyzed for statistical significance.
-    - p_value_threshold (float): The threshold for determining statistical significance.
 
-    Returns:
-    - PosthocResults: An object containing significant posthoc test results.
-    """
-    posthoc_results = PosthocResults()
-    posthoc = posthoc_nemenyi_friedman(df[variables_to_compare])
+def get_nemenyi_results(df, variables_to_compare, p_value_threshold):
+    validate_alpha(p_value_threshold)
+    data = _paired(df, variables_to_compare)
+    pairs = list(combinations(range(len(data.columns)), 2))
+    result = PosthocResults()
+    table = posthoc_nemenyi_friedman(data)
+    ranks = stats.rankdata(data.to_numpy(), axis=1).mean(axis=0)
+    for i, j in pairs:
+        groups = [_info(data.columns[q], data.iloc[:, q].to_numpy()) for q in [i, j]]
+        result.add_result(
+            "Nemenyi",
+            _summary(groups, rank=True),
+            table.iloc[i, j],
+            groups,
+            alpha=p_value_threshold,
+            correction_method="Nemenyi studentized range",
+            family_size=len(pairs),
+            effect_name="mean within-subject rank difference",
+            effect_size=float(ranks[i] - ranks[j]),
+            ci_method="Not estimated for this descriptive rank effect",
+        )
+    return result
 
-    for (i, var1), (j, var2) in combinations(enumerate(variables_to_compare), 2):
-        posthoc_p_value = posthoc.iloc[i, j]
-        if posthoc_p_value < p_value_threshold:
-            groups_info = [
-                {
-                    "name": var,
-                    "sample_size": df[var].size,
-                    "mean": df[var].mean(),
-                    "median": df[var].median(),
-                }
-                for var in [var1, var2]
-            ]
-            groups_info.sort(key=lambda x: x["median"], reverse=True)
 
-            result_pretty_text = f"{groups_info[0]['name']} ({groups_info[0]['median']:.3f}) > {groups_info[1]['name']} ({groups_info[1]['median']:.3f})"
-            posthoc_results.add_result(
-                "Nemenyi", result_pretty_text, posthoc_p_value, groups_info
-            )
+def get_friedman_posthoc_results(
+    df, variables_to_compare, p_value_threshold, *, n_resamples=9999, random_state=0
+):
+    """Pairwise within-row rank permutations with Holm adjustment, including ties."""
+    validate_options(p_value_threshold, n_resamples=n_resamples, random_state=random_state)
+    data = _paired(df, variables_to_compare)
+    ranks = stats.rankdata(data.to_numpy(), axis=1)
+    pairs = list(combinations(range(len(data.columns)), 2))
+    raw = []
+    for i, j in pairs:
 
-    return posthoc_results
+        def statistic(draws):
+            return np.abs(np.mean(draws[:, :, 0] - draws[:, :, 1], axis=1))
+
+        pair = ranks[:, [i, j]]
+        raw.append(
+            1.0
+            if np.all(pair[:, 0] == pair[:, 1])
+            else _row_permutation_p(pair, statistic, n_resamples, random_state)
+        )
+    adjusted = multipletests(raw, method="holm")[1]
+    result = PosthocResults()
+    for (i, j), p, p_raw in zip(pairs, adjusted, raw):
+        groups = [_info(data.columns[q], data.iloc[:, q].to_numpy()) for q in [i, j]]
+        result.add_result(
+            "Paired rank permutation",
+            _summary(groups, rank=True),
+            p,
+            groups,
+            alpha=p_value_threshold,
+            raw_p_value=p_raw,
+            correction_method="holm",
+            family_size=len(pairs),
+            effect_name="mean within-subject rank difference",
+            effect_size=float(np.mean(ranks[:, i] - ranks[:, j])),
+            ci_method="Not estimated for this descriptive rank effect",
+        )
+    return result

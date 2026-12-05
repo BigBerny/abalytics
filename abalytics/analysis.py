@@ -1,61 +1,104 @@
+"""Analysis entry points with explicit statistical targets and auditable results."""
+
 import warnings
-from typing import Optional, List
+from typing import List, Optional
 
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from .significance_tests import (
-    is_dichotomous,
-    is_numeric,
-    is_levene_significant,
-    is_gaussian,
-    are_differences_gaussian,
-    get_chi_square_significance,
-    get_chi_square_posthoc_results,
-    get_welch_anova_significance,
-    get_oneway_anova_significance,
-    get_kruskal_wallis_significance,
-    get_games_howell_posthoc_results,
-    get_tukeyhsd_posthoc_results,
-    get_dunn_posthoc_results,
-    get_cochrans_q_significance,
-    get_mcnemar_results,
-    get_repeated_measures_anova_significance,
-    get_repeated_measures_anova_posthoc_results,
-    get_wilcoxon_results,
-    get_friedman_significance,
-    get_nemenyi_results,
-)
+from . import significance_tests as st
+from .validation import select_outcomes, validate_columns, validate_options
 
 
 class AnalysisResults(BaseModel):
-    significant_results: Optional[List] = Field(
-        default=[],
-        description="A list of significant results from the statistical tests.",
+    significant_results: List[st.PosthocResult] = Field(default_factory=list)
+    comparisons: List[st.PosthocResult] = Field(default_factory=list)
+    info: Optional[str] = None
+    a_priori_test: Optional[str] = None
+    sample_size: Optional[int] = None
+    input_sample_size: Optional[int] = None
+    excluded_rows: int = 0
+    dichotomous_flag: Optional[bool] = None
+    levene_flag: Optional[bool] = None
+    gaussian_flag: Optional[bool] = None
+    omnibus_p_value: Optional[float] = None
+    omnibus_significant: Optional[bool] = None
+    test_name: Optional[str] = None
+    status: str = "not_run"
+    method: Optional[str] = None
+    target: Optional[str] = None
+    positive_event: Optional[str] = None
+    alpha: float = 0.05
+    notes: List[str] = Field(default_factory=list)
+    assumptions: List[str] = Field(default_factory=list)
+
+
+def _start(df, alpha, minimum, method, outcome_type, n_resamples, random_state):
+    validate_options(alpha, minimum, method, outcome_type, n_resamples, random_state)
+    if alpha > 0.05:
+        warnings.warn(
+            "p_value_threshold exceeds the conventional 0.05 level.", UserWarning, stacklevel=3
+        )
+    if method == "auto":
+        warnings.warn(
+            "method='auto' uses legacy assumption-test routing and can change the statistical question. Prefer a prespecified method='mean' or 'rank'.",
+            FutureWarning,
+            stacklevel=3,
+        )
+    return AnalysisResults(
+        input_sample_size=len(df),
+        alpha=alpha,
+        method=method,
+        assumptions=[
+            "Independent experimental units; correct randomization/pairing supplied by the caller.",
+            "Fixed-horizon analysis. Multiplicity control covers pairs within this call only.",
+        ],
+        notes=["Normality and variance flags are diagnostics, not proof that assumptions hold."],
     )
-    info: Optional[str] = Field(
-        default=None,
-        description="Additional information or notes regarding the analysis.",
-    )
-    a_priori_test: Optional[str] = Field(
-        default=None,
-        description="The name of the statistical test used in the analysis.",
-    )
-    sample_size: Optional[int] = Field(
-        default=None, description="The sample size used in the analysis."
-    )
-    dichotomous_flag: Optional[bool] = Field(
-        default=None,
-        description="Indicates if the data analyzed is dichotomous.",
-    )
-    levene_flag: Optional[bool] = Field(
-        default=None,
-        description="Indicates if Levene's test for homogeneity of variances is significant.",
-    )
-    gaussian_flag: Optional[bool] = Field(
-        default=None,
-        description="Indicates if the data follows a Gaussian distribution.",
-    )
+
+
+def _clean(result, df, columns):
+    clean = df.dropna(subset=columns).copy()
+    result.sample_size = len(clean)
+    result.excluded_rows = len(df) - len(clean)
+    if result.excluded_rows:
+        result.notes.append(
+            f"Excluded {result.excluded_rows} rows with missing required values; missingness may bias estimates."
+        )
+    return clean
+
+
+def _insufficient(result):
+    result.status = "insufficient_data"
+    result.info = "not enough data"
+    return result
+
+
+def _finish(result, p, name, posthoc):
+    p = st.finite_pvalue(p)
+    result.omnibus_p_value = p
+    result.omnibus_significant = p < result.alpha
+    result.test_name = name
+    result.a_priori_test = f"{name}, p-value = {st.format_pvalue(p)}"
+    result.comparisons = posthoc.comparisons
+    result.significant_results = posthoc.significant_results if result.omnibus_significant else []
+    if not result.omnibus_significant:
+        result.status = "not_significant"
+        result.info = f"not significant (p={st.format_pvalue(p)})"
+    elif not result.significant_results:
+        result.status = "omnibus_only"
+        result.info = (
+            "Overall difference detected; no pair identified after multiplicity adjustment."
+        )
+    else:
+        result.status = "significant"
+    return result
+
+
+def _degenerate(result, error):
+    result.status = "degenerate"
+    result.info = f"Analysis unavailable: {error}"
+    return result
 
 
 def analyze_independent_groups(
@@ -64,128 +107,112 @@ def analyze_independent_groups(
     group_column: str,
     p_value_threshold: float = 0.05,
     min_sample_size: int = 25,
-) -> Optional[AnalysisResults]:
+    *,
+    method: str = "mean",
+    outcome_type: str = "auto",
+    positive_value=None,
+    n_resamples: int = 9999,
+    random_state: int = 0,
+) -> AnalysisResults:
+    """Analyze independent groups.
+
+    Numeric ``method='mean'`` uses Welch ANOVA/Games-Howell; ``'anova'`` explicitly
+    assumes equal variances; ``'rank'`` uses Kruskal-Wallis/Dunn-Holm. Legacy
+    ``'auto'`` selects by diagnostics and warns. Binary outcomes use chi-square or
+    exact/conditional Monte Carlo tests, with pair-specific exact fallback.
+
+    ``outcome_type='auto'`` recognizes only boolean, 0/1 and conventional binary
+    strings. Use ``positive_value`` for other binary encodings or
+    ``outcome_type='numeric'`` to treat 0/1 as a numeric metric. Missing outcomes or
+    group labels are excluded and counted. Invalid finite/range/shape inputs raise
+    ValueError; insufficient/degenerate data have a distinct result status.
     """
-    Returns a text with the results of the statistical significance tests.
-
-    Parameters:
-    df (pandas.DataFrame): The dataframe containing the data to analyze.
-    variable_to_analyze (str): The column name in df that is to be analyzed for statistical significance.
-    group_column (str): The name of the column in df that contains the grouping variable.
-    p_value_threshold (float, optional): The threshold for determining statistical significance. Defaults to 0.05.
-    min_sample_size (int, optional): The minimum sample size for the data. Defaults to 25.
-
-    Returns:
-    AnalysisResults: An instance of the AnalysisResults class containing the following attributes:
-        - significant_results: A list of results of the statistical significance tests.
-        - info: A string containing information about the data if no results were found.
-        - a_priori_test: The name of the statistical test used in the analysis.
-        - sample_size: The sample size of the data.
-        - dichotomous_flag: A boolean flag indicating if the data is dichotomous (e.g. boolean).
-        - levene_flag: A boolean flag indicating if Levene's test for homogeneity of variances is significant.
-        - gaussian_flag: A boolean flag indicating if the data has a Gaussian distribution.
-    """
-    if p_value_threshold > 0.05:
-        warnings.warn(
-            "p_value_threshold is set to a value higher than the conventional alpha level of 0.05.",
-            UserWarning,
-            stacklevel=2,
-        )
-
-    if variable_to_analyze not in df.columns or group_column not in df.columns:
-        raise ValueError(
-            f"Both columns '{variable_to_analyze}' and '{group_column}' must be present in the DataFrame."
-        )
-
-    df = df.dropna(subset=[variable_to_analyze])
-    sample_size = len(df)
-    pvalue = None
-    info = None
-    a_priori_test = None
-    results = None
-    dichotomous_flag = False
-    levene_flag = None
-    gaussian_flag = None
-
-    # Check if any group has less than the minimum sample size
-    if (
-        df.groupby(group_column)[variable_to_analyze]
-        .apply(lambda x: len(x) < min_sample_size)
-        .any()
-    ):
-        info = "not enough data"
-    # Check if the variable is dichotomous (e.g. boolean)
-    elif is_dichotomous(df, variable_to_analyze):
-        dichotomous_flag = True
-        pvalue = get_chi_square_significance(df, group_column, variable_to_analyze)
-        a_priori_test = f"Chi-square, p-value = {pvalue:.3f}"
-        if pvalue < p_value_threshold:
-            results = get_chi_square_posthoc_results(
-                df, group_column, variable_to_analyze, p_value_threshold
-            )
-    elif is_numeric(df, variable_to_analyze):
-        # Step 1: Check normality first
-        gaussian_flag = is_gaussian(
-            df, variable_to_analyze, p_value_threshold, group_column
-        )
-
-        if gaussian_flag:
-            # Data is normal — check variance homogeneity
-            levene_flag = is_levene_significant(
-                df, group_column, variable_to_analyze, p_value_threshold
-            )
-
-            if levene_flag:
-                # Normal but unequal variances — Welch's ANOVA + Games-Howell
-                pvalue = get_welch_anova_significance(
-                    df, group_column, variable_to_analyze
-                )
-                a_priori_test = f"Welch's ANOVA, p-value = {pvalue:.3f}"
-                if pvalue < p_value_threshold:
-                    results = get_games_howell_posthoc_results(
-                        df, group_column, variable_to_analyze, p_value_threshold
-                    )
-            else:
-                # Normal and equal variances — One-way ANOVA + Tukey HSD
-                pvalue = get_oneway_anova_significance(
-                    df, group_column, variable_to_analyze
-                )
-                a_priori_test = f"One-way ANOVA, p-value = {pvalue:.3f}"
-                if pvalue < p_value_threshold:
-                    results = get_tukeyhsd_posthoc_results(
-                        df, group_column, variable_to_analyze, p_value_threshold
-                    )
-        else:
-            # Non-normal — non-parametric regardless of variance
-            pvalue = get_kruskal_wallis_significance(
-                df, group_column, variable_to_analyze
-            )
-            a_priori_test = f"Kruskal-Wallis, p-value = {pvalue:.3f}"
-            if pvalue < p_value_threshold:
-                results = get_dunn_posthoc_results(
-                    df, group_column, variable_to_analyze, p_value_threshold
-                )
-    else:
-        raise ValueError(
-            f"Variable '{variable_to_analyze}' must be dichotomous (e.g. boolean) or numeric."
-        )
-
-    # If no results were found, return a message
-    if results is None or len(results.significant_results) == 0:
-        if pvalue is not None:
-            info = f"not significant (p={pvalue:.3f})"
-
-    significant_results = results.significant_results if results else []
-
-    return AnalysisResults(
-        significant_results=significant_results,
-        info=info,
-        a_priori_test=a_priori_test,
-        sample_size=sample_size,
-        dichotomous_flag=dichotomous_flag,
-        levene_flag=levene_flag,
-        gaussian_flag=gaussian_flag,
+    validate_columns(df, [variable_to_analyze, group_column])
+    result = _start(
+        df, p_value_threshold, min_sample_size, method, outcome_type, n_resamples, random_state
     )
+    if method == "sign":
+        raise ValueError("The sign test is only available for two paired conditions.")
+    data = _clean(result, df, [variable_to_analyze, group_column])
+    if data.empty:
+        return _insufficient(result)
+    if data[group_column].nunique() < 2:
+        raise ValueError("At least two observed groups are required after removing missing rows.")
+    data, binary, event = select_outcomes(data, [variable_to_analyze], outcome_type, positive_value)
+    result.dichotomous_flag = binary
+    result.positive_event = event
+    result.target = (
+        "positive-event probability"
+        if binary
+        else ("rank/distribution effect" if method == "rank" else "mean")
+    )
+    sizes = data.groupby(group_column, observed=True, sort=False).size()
+    if (sizes < min_sample_size).any():
+        return _insufficient(result)
+    try:
+        if binary:
+            p, name = st.get_chi_square_test(
+                data,
+                group_column,
+                variable_to_analyze,
+                n_resamples=n_resamples,
+                random_state=random_state,
+            )
+            pairs = st.get_chi_square_posthoc_results(
+                data, group_column, variable_to_analyze, p_value_threshold
+            )
+        else:
+            result.gaussian_flag = st.is_gaussian(data, variable_to_analyze, 0.05, group_column)
+            result.levene_flag = st.is_levene_significant(
+                data, group_column, variable_to_analyze, 0.05
+            )
+            selected = method
+            if selected == "auto":
+                selected = (
+                    ("mean" if result.levene_flag else "anova") if result.gaussian_flag else "rank"
+                )
+                result.notes.append(
+                    "Legacy routing used normality/variance diagnostics at fixed alpha=0.05."
+                )
+            result.target = "rank/distribution effect" if selected == "rank" else "mean"
+            if selected == "rank":
+                result.assumptions.append(
+                    "Rank-distribution contrasts; interpretation as location differences requires comparable distribution shapes."
+                )
+                p = st.get_kruskal_wallis_significance(data, group_column, variable_to_analyze)
+                name = "Kruskal-Wallis"
+                pairs = st.get_dunn_posthoc_results(
+                    data, group_column, variable_to_analyze, p_value_threshold
+                )
+                if (sizes < 5).any():
+                    raise st.DegenerateDataError(
+                        "Kruskal-Wallis approximation requires at least five observations per group."
+                    )
+            elif selected == "anova":
+                result.assumptions.append(
+                    "Equal variances and approximately normal residuals, or justified large-sample approximation."
+                )
+                p = st.get_oneway_anova_significance(data, group_column, variable_to_analyze)
+                name = "One-way ANOVA"
+                pairs = st.get_tukeyhsd_posthoc_results(
+                    data, group_column, variable_to_analyze, p_value_threshold
+                )
+            else:
+                result.assumptions.append(
+                    "Finite variances and approximately normal sampling distributions of means; severe tails/outliers need separate assessment."
+                )
+                p = st.get_welch_anova_significance(data, group_column, variable_to_analyze)
+                name = "Welch's ANOVA"
+                pairs = st.get_games_howell_posthoc_results(
+                    data, group_column, variable_to_analyze, p_value_threshold
+                )
+        if "Monte Carlo" in name:
+            result.notes.append(
+                f"Monte Carlo p-value: {n_resamples} draws, seed {random_state}; minimum resolution {1 / (n_resamples + 1):g}."
+            )
+        return _finish(result, p, name, pairs)
+    except st.DegenerateDataError as error:
+        return _degenerate(result, error)
 
 
 def analyze_dependent_groups(
@@ -193,112 +220,111 @@ def analyze_dependent_groups(
     variables_to_compare: List[str],
     p_value_threshold: float = 0.05,
     min_sample_size: int = 25,
-) -> Optional[AnalysisResults]:
+    *,
+    method: str = "mean",
+    outcome_type: str = "auto",
+    positive_value=None,
+    n_resamples: int = 9999,
+    random_state: int = 0,
+) -> AnalysisResults:
+    """Analyze complete paired rows; the DataFrame index is never a subject ID.
+
+    Numeric ``mean`` uses a paired t-test (two conditions) or repeated-measures
+    ANOVA with sphericity correction and Bonferroni paired comparisons. ``rank``
+    uses Wilcoxon (two) or Friedman with permutation comparisons. ``sign`` is an
+    exact two-condition sign test that does not require symmetry of differences.
+    Binary outcomes use McNemar or Cochran's Q. All conditions must share a binary
+    encoding. Complete-case exclusions and required assumptions are returned.
     """
-    Analyzes dependent groups using appropriate statistical tests and returns an AnalysisResults object.
-
-    Parameters:
-    df (pandas.DataFrame): The dataframe containing the data to analyze.
-    variables_to_compare (List[str]): The column names in df that are to be analyzed for statistical significance.
-    p_value_threshold (float, optional): The threshold for determining statistical significance. Defaults to 0.05.
-    min_sample_size (int, optional): The minimum sample size for the data. Defaults to 25.
-
-    Returns:
-    AnalysisResults: An instance of the AnalysisResults class containing the following attributes:
-        - significant_results: A list of results of the statistical significance tests.
-        - info: A string containing information about the data if no results were found.
-        - sample_size: The sample size of the data.
-        - dichotomous_flag: A boolean flag indicating if the data is dichotomous (e.g. boolean).
-        - levene_flag: A boolean flag indicating if Levene's test for homogeneity of variances is significant.
-        - gaussian_flag: A boolean flag indicating if the data has a Gaussian distribution.
-    """
-    if p_value_threshold > 0.05:
-        warnings.warn(
-            "p_value_threshold is set to a value higher than the conventional alpha level of 0.05.",
-            UserWarning,
-            stacklevel=2,
-        )
-
-    missing_columns = [
-        variable for variable in variables_to_compare if variable not in df.columns
-    ]
-    if missing_columns:
-        raise ValueError(
-            f"Columns not found in DataFrame: {', '.join(missing_columns)}"
-        )
-
-    df = df.dropna(subset=variables_to_compare)
-    sample_size = len(df)
-    pvalue = None
-    info = None
-    a_priori_test = None
-    dichotomous_flag = False
-    levene_flag = False
-    gaussian_flag = False
-    results = None
-
-    # Check if any variable has less than the minimum sample size
-    if any(df[variable].count() < min_sample_size for variable in variables_to_compare):
-        info = "not enough data"
-    # Check if the variables are dichotomous (e.g. boolean)
-    elif all(is_dichotomous(df, variable) for variable in variables_to_compare):
-        dichotomous_flag = True
-        if len(variables_to_compare) > 2:
-            # Use Cochran's Q as omnibus test, then McNemar posthoc
-            pvalue = get_cochrans_q_significance(df, variables_to_compare)
-            a_priori_test = f"Cochran's Q, p-value = {pvalue:.3f}"
-            if pvalue < p_value_threshold:
-                _, results = get_mcnemar_results(
-                    df, variables_to_compare, p_value_threshold
-                )
-        else:
-            # Two variables: McNemar directly
-            pvalue, results = get_mcnemar_results(
-                df, variables_to_compare, p_value_threshold
-            )
-            a_priori_test = f"McNemar, p-value = {pvalue:.3f}"
-    elif all(is_numeric(df, variable) for variable in variables_to_compare):
-        # Check if pairwise differences follow a Gaussian distribution
-        gaussian_flag = are_differences_gaussian(
-            df, variables_to_compare, p_value_threshold
-        )
-        if gaussian_flag:
-            pvalue = get_repeated_measures_anova_significance(df, variables_to_compare)
-            a_priori_test = f"Repeated measures ANOVA, p-value = {pvalue:.3f}"
-            if pvalue < p_value_threshold:
-                results = get_repeated_measures_anova_posthoc_results(
-                    df, variables_to_compare, p_value_threshold
-                )
-        elif len(variables_to_compare) == 2:
-            pvalue, results = get_wilcoxon_results(
-                df, variables_to_compare, p_value_threshold
-            )
-            a_priori_test = f"Wilcoxon, p-value = {pvalue:.3f}"
-        else:
-            pvalue = get_friedman_significance(df, variables_to_compare)
-            a_priori_test = f"Friedman, p-value = {pvalue:.3f}"
-            if pvalue < p_value_threshold:
-                results = get_nemenyi_results(
-                    df, variables_to_compare, p_value_threshold
-                )
-    else:
-        raise ValueError(
-            "All variables must be dichotomous (e.g. boolean) or numeric."
-        )
-
-    # If no results were found, return a message
-    if not results or len(results.significant_results) == 0:
-        if pvalue is not None:
-            info = f"not significant (p={pvalue:.3f})"
-
-    significant_results = results.significant_results if results else []
-
-    return AnalysisResults(
-        significant_results=significant_results,
-        info=info,
-        a_priori_test=a_priori_test,
-        sample_size=sample_size,
-        dichotomous_flag=dichotomous_flag,
-        levene_flag=levene_flag,
-        gaussian_flag=gaussian_flag,
+    validate_columns(df, variables_to_compare)
+    if len(variables_to_compare) < 2:
+        raise ValueError("At least two distinct conditions are required.")
+    result = _start(
+        df, p_value_threshold, min_sample_size, method, outcome_type, n_resamples, random_state
     )
+    if method == "anova":
+        raise ValueError(
+            "method='anova' is for independent groups; use method='mean' for paired means."
+        )
+    if method == "sign" and len(variables_to_compare) != 2:
+        raise ValueError("The sign test requires exactly two conditions.")
+    data = _clean(result, df, variables_to_compare).reset_index(drop=True)
+    result.assumptions.append(
+        "Each row is one independent subject with correctly aligned repeated conditions; complete-case deletion is appropriate."
+    )
+    if data.empty:
+        return _insufficient(result)
+    data, binary, event = select_outcomes(data, variables_to_compare, outcome_type, positive_value)
+    result.dichotomous_flag = binary
+    result.positive_event = event
+    result.target = "positive-event probability" if binary else "paired mean difference"
+    if len(data) < min_sample_size:
+        return _insufficient(result)
+    try:
+        if binary:
+            if len(variables_to_compare) > 2:
+                p, name = st.get_cochrans_q_test(
+                    data, variables_to_compare, n_resamples=n_resamples, random_state=random_state
+                )
+            else:
+                name = "McNemar"
+            pair_p, pairs = st.get_mcnemar_results(
+                data,
+                variables_to_compare,
+                p_value_threshold,
+                n_resamples=n_resamples,
+                random_state=random_state,
+            )
+            if len(variables_to_compare) == 2:
+                p = pair_p
+                name = pairs.comparisons[0].analysis_method
+        else:
+            result.gaussian_flag = st.are_differences_gaussian(data, variables_to_compare, 0.05)
+            selected = ("mean" if result.gaussian_flag else "rank") if method == "auto" else method
+            if selected == "mean":
+                result.assumptions.append(
+                    "Approximately normal paired differences/within-subject contrasts, or justified sampling approximation; sphericity corrected when violated."
+                )
+                p = st.get_repeated_measures_anova_significance(data, variables_to_compare)
+                name = (
+                    "Paired t-test" if len(variables_to_compare) == 2 else "Repeated measures ANOVA"
+                )
+                pairs = st.get_repeated_measures_anova_posthoc_results(
+                    data, variables_to_compare, p_value_threshold
+                )
+            elif selected == "sign":
+                result.target = "probability of a positive paired difference, conditional on a nonzero difference"
+                result.notes.append("Sign test excludes zero differences.")
+                p, pairs = st.get_sign_results(data, variables_to_compare, p_value_threshold)
+                name = "Paired sign test"
+            elif len(variables_to_compare) == 2:
+                result.target = "symmetry of paired differences about zero"
+                result.assumptions.append(
+                    "Wilcoxon requires a justified signed-rank/symmetry hypothesis; nonnormality alone does not justify it."
+                )
+                p, pairs = st.get_wilcoxon_results(data, variables_to_compare, p_value_threshold)
+                name = "Wilcoxon"
+            else:
+                result.target = "within-subject rank/distribution effect"
+                result.assumptions.append(
+                    "Condition labels are exchangeable within subjects under the permutation null."
+                )
+                p, name = st.get_friedman_test(
+                    data, variables_to_compare, n_resamples=n_resamples, random_state=random_state
+                )
+                pairs = st.get_friedman_posthoc_results(
+                    data,
+                    variables_to_compare,
+                    p_value_threshold,
+                    n_resamples=n_resamples,
+                    random_state=random_state,
+                )
+        if "permutation" in name or (
+            not binary and result.target == "within-subject rank/distribution effect"
+        ):
+            result.notes.append(
+                f"Within-subject permutations: {n_resamples} draws, seed {random_state}; minimum p-value resolution {1 / (n_resamples + 1):g}."
+            )
+        return _finish(result, p, name, pairs)
+    except st.DegenerateDataError as error:
+        return _degenerate(result, error)

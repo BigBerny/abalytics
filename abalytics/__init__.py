@@ -1,10 +1,12 @@
-from .analysis import analyze_independent_groups, analyze_dependent_groups
-from . import significance_tests
-from . import utils
+from . import significance_tests, utils
+from .analysis import AnalysisResults, analyze_dependent_groups, analyze_independent_groups
+
+__version__ = "5.0.0"
 
 __all__ = [
-    'analyze_dependent_groups',
-    'analyze_independent_groups',
-    'significance_tests',
-    'utils'
+    "AnalysisResults",
+    "analyze_dependent_groups",
+    "analyze_independent_groups",
+    "significance_tests",
+    "utils",
 ]
